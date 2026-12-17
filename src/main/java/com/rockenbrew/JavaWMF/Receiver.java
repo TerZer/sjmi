@@ -50,10 +50,14 @@ public class Receiver {
 			switch (codeA) {
 
 			case EventCodes.STREAM_OFF:
-				
+
+				device.onStreamOff();
+
 				break;
 
 			case EventCodes.STREAM_ON:
+
+				device.onStreamOn();
 
 				break;
 

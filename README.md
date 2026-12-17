@@ -10,6 +10,7 @@ Functionality:
 * Stream and capture to Java BufferedImage(s)
 * Adjust brightness, white balance, focus, etc. (where available)
 * Video Format support for RGB24 & YUY2
+* Any capture format (MJPG, H264, NV12, ...) via VideoDevice.FORMAT_RGB32 + StreamProcessorRGB32: Media Foundation decodes each frame to RGB32
   * Overridable functions to implement new video formats (ie. NV12, MPG)
 
 Pending functionality:

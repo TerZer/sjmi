@@ -11,9 +11,11 @@
 #define FORMAT_YUY2 2
 #define FORMAT_MPG 3
 #define FORMAT_NV12 4
+#define FORMAT_RGB32 5 // any source format, decoded by Media Foundation to RGB32 (see StreamRGB32)
 
 #define PX_BYTES_RGB 3
 #define PX_BYTES_YUY2 2
+#define PX_BYTES_RGB32 4
 
 #define STOPPED 0
 #define STOPPING 1

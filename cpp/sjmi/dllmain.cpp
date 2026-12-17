@@ -36,7 +36,7 @@ int activeDeviceCount = 0; // camera device index
 Device* availDevice;
 UINT32 availDeviceCount = 0;
 
-jobject globalRcvr;
+jobject globalRcvr = NULL;
 
 boolean wait;
 
@@ -1162,6 +1162,7 @@ void Stream(UINT32 frameWidth, UINT32 frameHeight, UINT32 inputStreamLen, UINT32
             &timeStamp,
             &pSample									// Receives the sample or NULL
         );
+        JavaNotifyError(0x112, "READ SAMPLE " + to_string(flags));
         if (FAILED(hr))
         {
             StopStream();
@@ -1217,7 +1218,8 @@ void Stream(UINT32 frameWidth, UINT32 frameHeight, UINT32 inputStreamLen, UINT32
 
                         jbyte* transform = new jbyte[outputStreamLen];
 
-                        if (!YUY2toRGB24(pData, inputStreamLen, transform)) // transform yuy2 (bytes: "y1, cb, y2, cr, ...") to rgb24 (bytes: r, g, b, ...)
+                        const UINT32 yuy2Len = cbBitmapData < inputStreamLen ? cbBitmapData : inputStreamLen; // never read past the sample buffer
+                        if (!YUY2toRGB24(pData, yuy2Len, transform)) // transform yuy2 (bytes: "y1, cb, y2, cr, ...") to rgb24 (bytes: r, g, b, ...)
                         {
                             StopStream();
                             string errMsg = "Err: YUY2toRGB24";
@@ -1234,7 +1236,9 @@ void Stream(UINT32 frameWidth, UINT32 frameHeight, UINT32 inputStreamLen, UINT32
                     }
                     else // No transform; straight copy
                     {
-                        env->SetByteArrayRegion(outputStream, 0, outputStreamLen, (jbyte*)pData);
+                        // compressed samples (ie. MJPG) are shorter than outputStreamLen: never read past the sample buffer
+                        const UINT32 copyLen = cbBitmapData < outputStreamLen ? cbBitmapData : outputStreamLen;
+                        env->SetByteArrayRegion(outputStream, 0, copyLen, (jbyte*)pData);
                     }
 
                     // return image byte stream to java
@@ -1280,6 +1284,220 @@ done:
 }
 
 
+//
+// RGB32 stream (returnFormat == FORMAT_RGB32)
+//
+// Works for any native capture format, including compressed ones (MJPG, H264): the source reader
+// inserts the decoder and colour converter itself. Every frame is handed to Java as exactly
+// frameWidth * frameHeight * 4 bytes, rows top-down, bytes B, G, R, X per pixel
+// (ie. little-endian 0x00RRGGBB ints, the layout of BufferedImage.TYPE_INT_RGB).
+// One Java byte[] is reused for every frame, so the receiver must consume it before returning.
+//
+
+static void GetRGB32Layout(IMFSourceReader* pReader, UINT32& width, UINT32& height, LONG& stride)
+{
+    IMFMediaType* pType = NULL;
+    if (FAILED(pReader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &pType)))
+        return;
+
+    UINT32 w = 0, h = 0;
+    if (SUCCEEDED(MFGetAttributeSize(pType, MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0)
+    {
+        width = w;
+        height = h;
+    }
+
+    UINT32 defaultStride = 0;
+    if (SUCCEEDED(pType->GetUINT32(MF_MT_DEFAULT_STRIDE, &defaultStride)))
+        stride = (LONG)defaultStride; // may be negative (bottom-up image)
+    else
+    {
+        LONG calcStride = 0;
+        stride = SUCCEEDED(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, width, &calcStride)) ? calcStride : (LONG)(width * PX_BYTES_RGB32);
+    }
+
+    pType->Release();
+}
+
+// copy one RGB32 sample into the (frameWidth x frameHeight) Java frame; false if the buffer could not be read
+static bool CopyRGB32Frame(JNIEnv* env, jbyteArray frame, IMFMediaBuffer* pBuffer,
+    UINT32 frameWidth, UINT32 frameHeight, UINT32 bufWidth, UINT32 bufHeight, LONG defaultStride)
+{
+    const UINT32 dstRowBytes = frameWidth * PX_BYTES_RGB32;
+    const UINT32 rows = frameHeight < bufHeight ? frameHeight : bufHeight;
+    const UINT32 rowBytes = (frameWidth < bufWidth ? frameWidth : bufWidth) * PX_BYTES_RGB32;
+
+    if (rows == 0 || rowBytes == 0)
+        return false;
+
+    // preferred: IMF2DBuffer gives the real first (top) scanline and pitch, also for bottom-up images
+    IMF2DBuffer* p2DBuffer = NULL;
+    if (SUCCEEDED(pBuffer->QueryInterface(IID_PPV_ARGS(&p2DBuffer))))
+    {
+        BYTE* pScanline0 = NULL;
+        LONG pitch = 0;
+        HRESULT hr = p2DBuffer->Lock2D(&pScanline0, &pitch);
+        if (SUCCEEDED(hr))
+        {
+            if (pitch == (LONG)dstRowBytes && rowBytes == dstRowBytes)
+                env->SetByteArrayRegion(frame, 0, (jsize)(dstRowBytes * rows), (jbyte*)pScanline0);
+            else
+                for (UINT32 y = 0; y < rows; y++)
+                    env->SetByteArrayRegion(frame, (jsize)(y * dstRowBytes), (jsize)rowBytes, (jbyte*)(pScanline0 + (LONG_PTR)y * pitch));
+
+            p2DBuffer->Unlock2D();
+        }
+        p2DBuffer->Release();
+        return SUCCEEDED(hr);
+    }
+
+    // fallback: plain buffer + default stride from the media type
+    BYTE* pData = NULL;
+    DWORD maxLen = 0, curLen = 0;
+    if (FAILED(pBuffer->Lock(&pData, &maxLen, &curLen)))
+        return false;
+
+    const UINT64 absStride = (UINT64)(defaultStride < 0 ? -(LONGLONG)defaultStride : (LONGLONG)defaultStride);
+    const UINT64 firstRowOffset = defaultStride < 0 ? absStride * (bufHeight - 1) : 0; // bottom-up: top row is stored last
+    const UINT64 lastByte = defaultStride < 0 ? firstRowOffset + rowBytes : absStride * (rows - 1) + rowBytes;
+
+    const bool fits = absStride >= rowBytes && lastByte <= curLen; // never read past the sample buffer
+    if (fits)
+    {
+        BYTE* pScanline0 = pData + firstRowOffset;
+        for (UINT32 y = 0; y < rows; y++)
+            env->SetByteArrayRegion(frame, (jsize)(y * dstRowBytes), (jsize)rowBytes, (jbyte*)(pScanline0 + (LONG_PTR)y * defaultStride));
+    }
+
+    pBuffer->Unlock();
+    return fits;
+}
+
+void StreamRGB32(JNIEnv* env, jobject rcvr, UINT32 frameWidth, UINT32 frameHeight)
+{
+    ActiveDevice& actDevice = activeDevice[activeDeviceIndex];
+    const int deviceId = actDevice.device.id;
+
+    jclass rcvrClass = env->GetObjectClass(rcvr);
+    jmethodID rcvrNotifyImageData = env->GetMethodID(rcvrClass, "notifyImageData", "([BJ)V");
+    jmethodID rcvrNotifyEvent = env->GetMethodID(rcvrClass, "notifyEvent", "(I)V");
+    jmethodID rcvrNotifyError = env->GetMethodID(rcvrClass, "notifyError", "(ILjava/lang/String;)V");
+
+    IMFAttributes* readerConfig = NULL;
+    IMFSourceReader* pReader = NULL;
+    IMFMediaType* pOutputType = NULL;
+    IMFSample* pSample = NULL;
+    IMFMediaBuffer* pBuffer = NULL;
+    jbyteArray frame = NULL;
+    jbyteArray localFrame = NULL;
+
+    UINT32 bufWidth = frameWidth, bufHeight = frameHeight;
+    LONG defaultStride = (LONG)(frameWidth * PX_BYTES_RGB32);
+    DWORD streamIndex = 0, flags = 0;
+    LONGLONG timeStamp = 0;
+    long sampleCount = 0;
+    const char* errMsg = NULL;
+    int errCode = ERROR_STREAM;
+
+    HRESULT hr = MFCreateAttributes(&readerConfig, 3);
+    if (SUCCEEDED(hr)) hr = readerConfig->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE); // decode + colour convert
+    if (SUCCEEDED(hr)) hr = readerConfig->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    if (SUCCEEDED(hr)) hr = readerConfig->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE); // keep the device usable (ie. focus) after the stream stops
+    if (FAILED(hr)) { errMsg = "Err: MFCreateAttributes"; goto done; }
+
+    hr = MFCreateSourceReaderFromMediaSource(actDevice.pVideoSource, readerConfig, &pReader);
+    if (FAILED(hr)) { errMsg = "Err: MFCreateSourceReaderFromMediaSource"; goto done; }
+
+    // 1. native capture format, as selected with SetActiveCaptureFormat (resolution, frame rate, MJPG/YUY2/...)
+    hr = pReader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, actDevice.pVideoMediaType);
+    if (FAILED(hr)) { errMsg = "Err: SetCurrentMediaType (capture format)"; goto done; }
+
+    // 2. decoded output
+    hr = MFCreateMediaType(&pOutputType);
+    if (SUCCEEDED(hr)) hr = pOutputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = pOutputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(pOutputType, MF_MT_FRAME_SIZE, frameWidth, frameHeight);
+    if (SUCCEEDED(hr)) hr = pReader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, pOutputType);
+    if (FAILED(hr)) { errMsg = "Err: SetCurrentMediaType (RGB32 output)"; goto done; }
+
+    GetRGB32Layout(pReader, bufWidth, bufHeight, defaultStride);
+
+    // one frame array, reused for every frame
+    localFrame = env->NewByteArray((jsize)(frameWidth * frameHeight * PX_BYTES_RGB32));
+    if (localFrame == NULL) { env->ExceptionClear(); hr = E_OUTOFMEMORY; errMsg = "Err: out of memory (frame buffer)"; goto done; }
+    frame = (jbyteArray)env->NewGlobalRef(localFrame);
+    env->DeleteLocalRef(localFrame);
+
+    env->CallVoidMethod(rcvr, rcvrNotifyEvent, STREAM_ON + deviceId); // notify stream on
+
+    while (actDevice.streaming == STREAMING)
+    {
+        hr = pReader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIndex, &flags, &timeStamp, &pSample);
+
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR))
+        {
+            if (SUCCEEDED(hr)) hr = E_FAIL;
+            errCode = sampleCount == 0 ? ERROR_STREAM_DEVICE_FIRST : ERROR_STREAM_DEVICE_MID; // first frame failing: probably device in use
+            errMsg = "Err: ReadSample";
+            goto done;
+        }
+
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+            break;
+
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)
+            GetRGB32Layout(pReader, bufWidth, bufHeight, defaultStride);
+
+        if (pSample)
+        {
+            if (SUCCEEDED(pSample->ConvertToContiguousBuffer(&pBuffer)))
+            {
+                if (CopyRGB32Frame(env, frame, pBuffer, frameWidth, frameHeight, bufWidth, bufHeight, defaultStride))
+                {
+                    env->CallVoidMethod(rcvr, rcvrNotifyImageData, frame, (jlong)timeStamp); // java consumes the frame synchronously
+                    if (env->ExceptionCheck())
+                    {
+                        env->ExceptionDescribe(); // a java-side problem must not kill the stream
+                        env->ExceptionClear();
+                    }
+                }
+                SafeRelease(&pBuffer);
+            }
+
+            SafeRelease(&pSample);
+            sampleCount++;
+        }
+    }
+
+done:
+
+    actDevice.streaming = STOPPED;
+
+    if (errMsg != NULL)
+    {
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+
+        char msg[192];
+        snprintf(msg, sizeof(msg), "%s (hr=0x%08lX)", errMsg, (unsigned long)hr);
+        jstring jErrMsg = env->NewStringUTF(msg);
+        env->CallVoidMethod(rcvr, rcvrNotifyError, errCode, jErrMsg);
+        env->DeleteLocalRef(jErrMsg);
+    }
+
+    env->CallVoidMethod(rcvr, rcvrNotifyEvent, STREAM_OFF + deviceId); // notify stream off
+
+    SafeRelease(&pBuffer);
+    SafeRelease(&pSample);
+    SafeRelease(&pOutputType);
+    SafeRelease(&pReader);
+    SafeRelease(&readerConfig);
+
+    if (frame != NULL)
+        env->DeleteGlobalRef(frame);
+}
+
+
 JNIEXPORT boolean JNICALL Java_com_rockenbrew_JavaWMF_VideoDevice_StartStream
 (JNIEnv* env, jobject thisObject, jint returnFormat, jobject rcvr)
 {
@@ -1306,6 +1524,16 @@ JNIEXPORT boolean JNICALL Java_com_rockenbrew_JavaWMF_VideoDevice_StartStream
         // Get Frame Rate of given CaptureFormat
         UINT32 frameWidth, frameHeight;
         LogUINT32AsUINT64(GetAttrVarByGUID(MF_MT_FRAME_SIZE, device.captureFormat), frameWidth, frameHeight);
+
+        if (returnFormat == FORMAT_RGB32) // any source format, decoded by Media Foundation
+        {
+            device.rcvr = rcvr;
+            device.streaming = STREAMING;
+
+            StreamRGB32(env, rcvr, frameWidth, frameHeight);
+
+            return TRUE;
+        }
 
         // Set length of in/ouput byte arrays
         UINT32 inputStreamLen = (frameWidth * frameHeight * PX_BYTES_RGB); // assume RGB24

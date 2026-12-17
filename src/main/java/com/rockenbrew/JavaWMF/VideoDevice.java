@@ -15,12 +15,21 @@ public class VideoDevice {
 	public static final int FORMAT_MPG = 3;
 	public static final int FORMAT_NV12 = 4;
 	public static final int FORMAT_Y8 = 3;
+	/**
+	 * Return format for any capture format, compressed ones (MJPG, H264) included: Media Foundation decodes
+	 * each frame to RGB32. The processor receives exactly width * height * 4 bytes, rows top-down,
+	 * bytes B, G, R, X per pixel (little-endian 0x00RRGGBB ints, see {@link StreamProcessorRGB32}).
+	 * The same byte[] is reused for every frame, so a processor must copy what it keeps.
+	 */
+	public static final int FORMAT_RGB32 = 5;
 
 	public static String FORMAT_DEFAULT_STR = "MFVideoFormat_RGB24";
 	public static String FORMAT_RGB24_STR = "MFVideoFormat_RGB24";
 	public static String FORMAT_YUY2_STR = "MFVideoFormat_YUY2";
+	public static String FORMAT_MJPG_STR = "MFVideoFormat_MJPG";
 	public static String FORMAT_MPG_STR = "MFVideoFormat_MPG";
 	public static String FORMAT_NV12_STR = "MFVideoFormat_NV12";
+	public static String FORMAT_RGB32_STR = "MFVideoFormat_RGB32";
 	
 	public static final int PROP_BRIGHTNESS = 0;
 	public static final int PROP_CONTRAST = 1;

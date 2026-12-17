@@ -1,5 +1,6 @@
 package com.rockenbrew.JavaWMF;
 
+import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.event.HyperlinkEvent;
 import javax.swing.event.HyperlinkListener;
@@ -8,6 +9,8 @@ import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.WindowEvent;
 import java.awt.event.WindowListener;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.net.URISyntaxException;
@@ -378,6 +381,9 @@ public class CamTest {
 				selectedDevice.setReturnFormat(VideoDevice.FORMAT_DEFAULT);
 				selectedDevice.setProcessor(new StreamProcessorRGB24());
 			}
+			else if(format.matches(VideoDevice.FORMAT_MJPG_STR)){
+				selectedDevice.setProcessor(new StreamProcessorMJPG());
+			}
 			else {
 				selectedDevice.setReturnFormat(VideoDevice.FORMAT_Y8);
 				selectedDevice.setProcessor(new StreamProcessorY8());
@@ -386,7 +392,7 @@ public class CamTest {
 				selectedDevice.startStream();
 			}
 
-			new Thread(() -> {
+			/*new Thread(() -> {
 				try {
 					Thread.sleep(1000);
 				} catch (InterruptedException e) {
@@ -395,7 +401,7 @@ public class CamTest {
 				System.out.println("TRY AUTOFOCUS!");
 				selectedDevice.setDeviceProp(VideoDevice.PROP_FOCUS, 1, VideoDevice.CAMERA_CONTROL_FLAGS_MANUAL);
 				selectedDevice.setDeviceProp(VideoDevice.PROP_FOCUS, 0, VideoDevice.CAMERA_CONTROL_FLAGS_AUTO);
-			}).start();
+			}).start();*/
 
 		}
 		
